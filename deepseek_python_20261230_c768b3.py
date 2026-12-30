@@ -58,7 +58,7 @@ def run(target, port, fps, quality, scale):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--target", required=True)
+    p.add_argument("--target", required=True, help="IP директора в Radmin VPN (например 26.XX.XX.XX)")
     p.add_argument("--port", type=int, default=5000)
     p.add_argument("--fps", type=int, default=30, choices=[30, 60])
     p.add_argument("--quality", type=int, default=70)
