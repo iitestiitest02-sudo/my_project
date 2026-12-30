@@ -1,95 +1,128 @@
-#!/usr/bin/env python3
-"""
-student_agent.py — скрытый агент ученика.
-
-Запуск (Windows, без окна):
-    pythonw student_agent.py --target 26.124.146.217 --port 5000 --fps 60
-"""
-
-import argparse
-import io
-import os
+import ctypes
 import socket
+import struct
 import sys
+import threading
 import time
-
+import cv2
 import mss
-from PIL import Image
+import numpy as np
+
+HOST = "0.0.0.0"
+PORT = 50555
+DISCOVERY_PORT = 50556
+STUDENT_NAME = "Ученик_1"
+
+# Если broadcast в твоей комнате Radmin не доходит, впиши сюда IP ПК директора из Radmin
+DISCOVERY_TARGET = "<broadcast>"
 
 
 def hide_console():
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-            if hwnd:
-                ctypes.windll.user32.ShowWindow(hwnd, 0)
-        except Exception:
-            pass
-    elif sys.platform in ("linux", "darwin"):
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull, sys.stdout.fileno())
-            os.dup2(devnull, sys.stderr.fileno())
-        except Exception:
-            pass
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+        kernel32.FreeConsole()
+    except Exception:
+        pass
 
 
-def run(target, port, fps, quality, scale):
+class StreamState:
+    def __init__(self):
+        self.fps = 30
+        self.active = True
+        self.lock = threading.Lock()
+
+
+def discovery_beacon(state: StreamState):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.settimeout(1.0)
 
-    sct = mss.mss()
-    monitor = sct.monitors[1]
-
-    interval = 1.0 / fps
-    frame_id = 0
-
-    while True:
-        t0 = time.time()
-
-        img = sct.grab(monitor)
-        pil = Image.frombytes("RGB", img.size, img.rgb)
-
-        if scale != 1.0:
-            new_size = (max(1, int(pil.width * scale)),
-                        max(1, int(pil.height * scale)))
-            pil = pil.resize(new_size, Image.BILINEAR)
-
-        buf = io.BytesIO()
-        pil.save(buf, format="JPEG", quality=quality)
-        jpeg = buf.getvalue()
-
-        packet = frame_id.to_bytes(4, "big") + jpeg
-
-        if len(packet) > 60000:
-            buf = io.BytesIO()
-            pil.save(buf, format="JPEG", quality=max(20, quality - 25))
-            packet = frame_id.to_bytes(4, "big") + buf.getvalue()
-
+    payload = f"RADMIN_STUDENT|{STUDENT_NAME}|{PORT}".encode("utf-8")
+    while state.active:
         try:
-            sock.sendto(packet, (target, port))
+            sock.sendto(payload, (DISCOVERY_TARGET, DISCOVERY_PORT))
         except OSError:
             pass
+        time.sleep(2.0)
 
-        frame_id += 1
-        elapsed = time.time() - t0
-        sleep_time = interval - elapsed
-        if sleep_time > 0:
-            time.sleep(sleep_time)
+    sock.close()
+
+
+def handle_client(conn: socket.socket, addr, state: StreamState):
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        name_bytes = STUDENT_NAME.encode("utf-8")
+        conn.sendall(struct.pack("!I", len(name_bytes)) + name_bytes)
+
+        def recv_commands():
+            try:
+                while state.active:
+                    data = conn.recv(64)
+                    if not data:
+                        break
+                    msg = data.decode("utf-8", errors="ignore").strip()
+                    if msg.startswith("FPS:"):
+                        val = int(msg.split(":", 1)[1])
+                        if val in (15, 30, 60):
+                            with state.lock:
+                                state.fps = val
+            except Exception:
+                pass
+
+        threading.Thread(target=recv_commands, daemon=True).start()
+
+        with mss.mss() as sct:
+            monitor = sct.monitors[1]
+            while state.active:
+                with state.lock:
+                    target_fps = state.fps
+
+                t0 = time.perf_counter()
+                raw = np.array(sct.grab(monitor))
+                frame = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
+
+                quality = 65 if target_fps >= 60 else 75
+                ok, enc = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                if not ok:
+                    continue
+
+                jpg = enc.tobytes()
+                conn.sendall(struct.pack("!I", len(jpg)) + jpg)
+
+                delay = max(0.0, (1.0 / target_fps) - (time.perf_counter() - t0))
+                if delay > 0:
+                    time.sleep(delay)
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
+def main():
+    hide_console()
+
+    state = StreamState()
+    threading.Thread(target=discovery_beacon, args=(state,), daemon=True).start()
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((HOST, PORT))
+    server.listen(5)
+
+    try:
+        while True:
+            conn, addr = server.accept()
+            threading.Thread(target=handle_client, args=(conn, addr, state), daemon=True).start()
+    except KeyboardInterrupt:
+        state.active = False
+        server.close()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--target", required=True, help="IP директора в Radmin VPN")
-    parser.add_argument("--port", type=int, default=5000)
-    parser.add_argument("--fps", type=int, default=30, choices=[30, 60])
-    parser.add_argument("--quality", type=int, default=70)
-    parser.add_argument("--scale", type=float, default=0.75)
-    parser.add_argument("--no-hide", action="store_true")
-    args = parser.parse_args()
-
-    if not args.no_hide:
-        hide_console()
-
-    run(args.target, args.port, args.fps, args.quality, args.scale)
+    main()
