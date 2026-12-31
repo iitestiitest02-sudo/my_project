@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-student_agent.py — ученик.
-TCP 5000  — видео (директор подключается)
-TCP 5001  — фото  ([4б len][4б w][4б h][BGR24] или len=0 — закрыть)
-UDP 50556 — discovery
-Фото: WinAPI GDI, без рамок, на весь экран, поверх панели задач. PIL не требуется.
+student_agent.py — ФИНАЛЬНАЯ версия.
+- Трансляция экрана: TCP 5000
+- Фото: TCP 5001, формат [4б len][4б w][4б h][BGR24], len=0 — закрыть
+- Discovery: UDP 50556
+- Показ фото: ТОЛЬКО WinAPI GDI. Без PIL. Без файлов. Без os.startfile. Без рамок.
 """
 
 import ctypes
@@ -16,6 +16,10 @@ import sys
 import threading
 import time
 import zlib
+
+# Запрещаем случайное использование PIL в этом процессе (защита от старого кода)
+if "PIL" in sys.modules:
+    raise SystemExit("PIL не должен использоваться в student_agent.py")
 
 STUDENT_NAME = os.environ.get("STUDENT_NAME", socket.gethostname())
 STREAM_PORT = 5000
@@ -41,6 +45,8 @@ WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 VK_ESCAPE = 0x1B
+
+SW_SHOW = 5
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -78,7 +84,7 @@ class WNDCLASSW(ctypes.Structure):
     ]
 
 
-# ---------- захват экрана ----------
+# ---------------- захват экрана ----------------
 def capture_screen_rgb(scale_div: int = 2):
     src_w = max(1, user32.GetSystemMetrics(0))
     src_h = max(1, user32.GetSystemMetrics(1))
@@ -118,18 +124,18 @@ def capture_screen_rgb(scale_div: int = 2):
 
 
 def hide_console():
-    if sys.platform == "win32":
-        try:
-            hwnd = kernel32.GetConsoleWindow()
-            if hwnd:
-                user32.ShowWindow(hwnd, 0)
-        except Exception:
-            pass
+    try:
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
 
 
-# ---------- полноэкранное окно фото через WinAPI ----------
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
-                             wintypes.WPARAM, wintypes.LPARAM)
+# ---------------- полноэкранное окно фото (WinAPI) ----------------
+WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
 
 
 class FullscreenPhoto:
@@ -142,21 +148,24 @@ class FullscreenPhoto:
         self._wndproc_ref = None
         self._class_name = "StudentFullscreenPhotoWnd"
         self.thread = None
+        self._lock = threading.Lock()
 
     def show(self, bgr: bytes, w: int, h: int):
-        self.close()
-        self.bgr = bgr
-        self.bmp_w, self.bmp_h = w, h
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        with self._lock:
+            self.close()
+            self.bgr = bgr
+            self.bmp_w, self.bmp_h = w, h
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
 
     def close(self):
-        if self.hwnd:
-            try:
-                user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
-            except Exception:
-                pass
-        self.hwnd = None
+        with self._lock:
+            if self.hwnd:
+                try:
+                    user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+            self.hwnd = None
 
     def _create_dib(self, bgr: bytes, w: int, h: int):
         hdc = user32.GetDC(None)
@@ -182,9 +191,11 @@ class FullscreenPhoto:
             user32.GetClientRect(hwnd, ctypes.byref(rect))
             cw, ch = rect.right - rect.left, rect.bottom - rect.top
 
+            # Черный фон
             brush = gdi32.GetStockObject(4)  # BLACK_BRUSH
             user32.FillRect(hdc, ctypes.byref(rect), brush)
 
+            # Рисуем картинку с сохранением пропорций
             if self.hbitmap and self.bmp_w > 0 and self.bmp_h > 0:
                 hdc_mem = gdi32.CreateCompatibleDC(hdc)
                 old = gdi32.SelectObject(hdc_mem, self.hbitmap)
@@ -255,7 +266,7 @@ class FullscreenPhoto:
         self.hwnd = hwnd
         self.hbitmap = self._create_dib(self.bgr, self.bmp_w, self.bmp_h)
 
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.ShowWindow(hwnd, SW_SHOW)
         user32.UpdateWindow(hwnd)
         user32.SetForegroundWindow(hwnd)
 
@@ -268,7 +279,7 @@ class FullscreenPhoto:
 photo_win = FullscreenPhoto()
 
 
-# ---------- discovery ----------
+# ---------------- discovery ----------------
 def discovery_beacon(stop_event):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -282,7 +293,7 @@ def discovery_beacon(stop_event):
     sock.close()
 
 
-# ---------- TCP серверы ----------
+# ---------------- TCP серверы ----------------
 def stream_server():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
