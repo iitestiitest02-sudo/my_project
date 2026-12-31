@@ -13,14 +13,11 @@ HOST = "0.0.0.0"
 PORT = 50555
 DISCOVERY_PORT = 50556
 STUDENT_NAME = os.environ.get("STUDENT_NAME", socket.gethostname())
-
-# Если broadcast в комнате Radmin VPN не проходит, впиши сюда IP ПК директора из Radmin
 DISCOVERY_TARGET = "<broadcast>"
-
-# 1 = полный экран, 2 = в 2 раза меньше по каждой стороне (быстрее по VPN без JPEG)
 SCALE_DIV = 2
 
 WATCHDOG_FLAG = "--worker"
+SUPERVISOR_FLAG = "--supervisor"
 
 
 def hide_console():
@@ -35,6 +32,32 @@ def hide_console():
         k32.FreeConsole()
     except Exception:
         pass
+
+
+def find_pythonw() -> str:
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    pyw = os.path.join(exe_dir, "pythonw.exe")
+    if os.path.exists(pyw):
+        return pyw
+    return sys.executable
+
+
+def spawn_detached(args):
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = (
+            subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP
+            | subprocess.CREATE_NO_WINDOW
+        )
+    subprocess.Popen(
+        args,
+        creationflags=creationflags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
 
 
 def acquire_single_instance_mutex(name: str):
@@ -86,7 +109,7 @@ def capture_screen_zlib(scale_div: int = 2) -> bytes:
     hbm = gdi32.CreateCompatibleBitmap(hdc_screen, dst_w, dst_h)
     old_bm = gdi32.SelectObject(hdc_mem, hbm)
 
-    gdi32.SetStretchBltMode(hdc_mem, 3)  # HALFTONE
+    gdi32.SetStretchBltMode(hdc_mem, 3)
     gdi32.StretchBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, 0, 0, src_w, src_h, SRCCOPY)
 
     bmi = BITMAPINFO()
@@ -203,21 +226,17 @@ def run_supervisor():
     if _mutex is None:
         return
 
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-
     while True:
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, WATCHDOG_FLAG]
         else:
-            pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-            interp = pyw if os.path.exists(pyw) else sys.executable
-            cmd = [interp, os.path.abspath(__file__), WATCHDOG_FLAG]
+            cmd = [find_pythonw(), os.path.abspath(__file__), WATCHDOG_FLAG]
 
         proc = subprocess.Popen(
             cmd,
-            creationflags=creationflags,
+            creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS)
+            if sys.platform == "win32"
+            else 0,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -229,8 +248,18 @@ def run_supervisor():
 def main():
     if WATCHDOG_FLAG in sys.argv:
         run_worker()
-    else:
+        return
+
+    if SUPERVISOR_FLAG in sys.argv:
         run_supervisor()
+        return
+
+    # Первый запуск: отвязываем супервизор и мгновенно выходим, чтобы окно/терминал закрылся
+    if getattr(sys, "frozen", False):
+        spawn_detached([sys.executable, SUPERVISOR_FLAG])
+    else:
+        spawn_detached([find_pythonw(), os.path.abspath(__file__), SUPERVISOR_FLAG])
+    os._exit(0)
 
 
 if __name__ == "__main__":
