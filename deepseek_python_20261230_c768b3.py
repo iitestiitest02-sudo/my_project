@@ -71,6 +71,48 @@ def acquire_single_instance_mutex(name: str):
     return handle
 
 
+def install_autostart():
+    """Создаёт ярлык в папке автозагрузки Windows (shell:startup)."""
+    if sys.platform != "win32":
+        return
+    try:
+        startup_dir = os.path.join(
+            os.environ["APPDATA"],
+            "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
+        )
+        os.makedirs(startup_dir, exist_ok=True)
+        shortcut_path = os.path.join(startup_dir, "RadminStudentAgent.lnk")
+
+        if getattr(sys, "frozen", False):
+            target = sys.executable
+            arguments = SUPERVISOR_FLAG
+            working_dir = os.path.dirname(sys.executable)
+        else:
+            target = find_pythonw()
+            arguments = f'"{os.path.abspath(__file__)}" {SUPERVISOR_FLAG}'
+            working_dir = os.path.dirname(os.path.abspath(__file__))
+
+        # Создаём .lnk через PowerShell (без сторонних библиотек)
+        ps_script = (
+            f'$WshShell = New-Object -ComObject WScript.Shell; '
+            f'$Shortcut = $WshShell.CreateShortcut("{shortcut_path}"); '
+            f'$Shortcut.TargetPath = "{target}"; '
+            f'$Shortcut.Arguments = \'{arguments}\'; '
+            f'$Shortcut.WorkingDirectory = "{working_dir}"; '
+            f'$Shortcut.WindowStyle = 7; '
+            f'$Shortcut.Save()'
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
         ("biSize", wintypes.DWORD),
@@ -254,7 +296,8 @@ def main():
         run_supervisor()
         return
 
-    # Первый запуск: отвязываем супервизор и мгновенно выходим, чтобы окно/терминал закрылся
+    # Первый запуск: ставим автозагрузку, отвязываем супервизор и мгновенно выходим
+    install_autostart()
     if getattr(sys, "frozen", False):
         spawn_detached([sys.executable, SUPERVISOR_FLAG])
     else:
