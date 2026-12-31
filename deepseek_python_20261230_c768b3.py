@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 student_agent.py — ученик.
-TCP 5000 — видео (директор подключается)
-TCP 5001 — фото ([4б len][4б w][4б h][BGR24]; len=0 — закрыть)
+TCP 5000 — видео
+TCP 5001 — фото: [4б len][PNG]; len=0 — закрыть
 UDP 50556 — discovery
-Фото: Tkinter-окно overrideredirect(True), на весь экран, поверх всех.
-Рисование — WinAPI GDI в HWND окна. PIL НЕ нужен.
+Фото: Tkinter Toplevel overrideredirect(True) + PhotoImage(PNG).
+Без PIL. Без рамки. На весь экран. Поверх всех.
 """
 
 import ctypes
@@ -40,7 +40,6 @@ user32.GetDC.restype = wintypes.HDC
 user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetSystemMetrics.restype = ctypes.c_int
-user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -57,11 +56,6 @@ gdi32.StretchBlt.argtypes = [
 ]
 gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
                             ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
-gdi32.GetStockObject.argtypes = [ctypes.c_int]
-gdi32.GetStockObject.restype = wintypes.HGDIOBJ
-gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
-                                   ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
-gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 
 kernel32.GetConsoleWindow.restype = wintypes.HWND
 
@@ -84,11 +78,6 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 class BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
-
-
-class RECT(ctypes.Structure):
-    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
-                ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
 
 
 def capture_screen_rgb(scale_div=2):
@@ -138,8 +127,8 @@ def hide_console():
         pass
 
 
-# ---------------- Tkinter-показ фото ----------------
-photo_queue: "queue.Queue[tuple[int, int, bytes] | None]" = queue.Queue()
+# ---------------- Tkinter-показ PNG ----------------
+photo_queue: "queue.Queue[bytes | None]" = queue.Queue()
 
 
 def tk_photo_loop():
@@ -147,71 +136,27 @@ def tk_photo_loop():
     root.withdraw()
 
     win = None
-    hwnd_win = None
-    hbitmap = None
-    bmp_w = 0
-    bmp_h = 0
+    lbl = None
+    tk_img = None
 
     def destroy_win():
-        nonlocal win, hwnd_win, hbitmap
+        nonlocal win, lbl, tk_img
         if win is not None:
             try:
                 win.destroy()
             except Exception:
                 pass
-        if hbitmap:
-            try:
-                gdi32.DeleteObject(hbitmap)
-            except Exception:
-                pass
         win = None
-        hwnd_win = None
-        hbitmap = None
+        lbl = None
+        tk_img = None
 
-    def make_dib(bgr: bytes, w: int, h: int):
-        hdc = user32.GetDC(None)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 24
-        bmi.bmiHeader.biCompression = 0
-        bits = ctypes.c_void_p()
-        hbm = gdi32.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-        if hbm and bits:
-            ctypes.memmove(bits, bgr, len(bgr))
-        user32.ReleaseDC(None, hdc)
-        return hbm
-
-    def paint(hwnd):
-        if not hbitmap or bmp_w <= 0 or bmp_h <= 0:
-            return
-        hdc = user32.GetDC(hwnd)
-        rc = RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(rc))
-        cw = max(1, rc.right - rc.left)
-        ch = max(1, rc.bottom - rc.top)
-
-        brush = gdi32.GetStockObject(4)
-        user32.FillRect(hdc, ctypes.byref(rc), brush)
-
-        hdc_mem = gdi32.CreateCompatibleDC(hdc)
-        old = gdi32.SelectObject(hdc_mem, hbitmap)
-        scale = min(cw / bmp_w, ch / bmp_h)
-        nw = max(1, int(bmp_w * scale))
-        nh = max(1, int(bmp_h * scale))
-        x = (cw - nw) // 2
-        y = (ch - nh) // 2
-        gdi32.SetStretchBltMode(hdc, 3)
-        gdi32.StretchBlt(hdc, x, y, nw, nh, hdc_mem, 0, 0, bmp_w, bmp_h, SRCCOPY)
-        gdi32.SelectObject(hdc_mem, old)
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(hwnd, hdc)
-
-    def show(bgr: bytes, w: int, h: int):
-        nonlocal win, hwnd_win, hbitmap, bmp_w, bmp_h
+    def show_png(png_bytes: bytes):
+        nonlocal win, lbl, tk_img
         destroy_win()
+
+        tmp = os.path.join(os.environ.get("TEMP", "."), "_student_fs.png")
+        with open(tmp, "wb") as f:
+            f.write(png_bytes)
 
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
@@ -221,18 +166,33 @@ def tk_photo_loop():
         win.attributes("-topmost", True)
         win.configure(bg="black")
         win.geometry(f"{sw}x{sh}+0+0")
+
+        try:
+            tk_img = tk.PhotoImage(file=tmp)
+        except Exception:
+            tk_img = None
+
+        if tk_img is not None:
+            # Подгоняем по размеру с сохранением пропорций через zoom/subsample
+            iw, ih = tk_img.width(), tk_img.height()
+            scale = min(sw / max(1, iw), sh / max(1, ih))
+            if scale > 1:
+                k = int(scale)
+                if k > 1:
+                    tk_img = tk_img.zoom(k, k)
+            elif scale < 1:
+                k = max(1, int(1 / scale))
+                tk_img = tk_img.subsample(k, k)
+
+            lbl = tk.Label(win, image=tk_img, bg="black")
+            lbl.image = tk_img
+            lbl.place(relx=0.5, rely=0.5, anchor="center")
+        else:
+            lbl = tk.Label(win, text="", bg="black")
+            lbl.pack(fill=tk.BOTH, expand=True)
+
         win.bind("<Escape>", lambda _e: photo_queue.put(None))
         win.focus_force()
-
-        # получаем HWND окна Tkinter
-        win.update_idletasks()
-        hwnd_win = int(win.winfo_id())
-
-        bmp_w, bmp_h = w, h
-        hbitmap = make_dib(bgr, w, h)
-
-        # первичная отрисовка
-        paint(hwnd_win)
 
     def process():
         try:
@@ -241,8 +201,7 @@ def tk_photo_loop():
                 if item is None:
                     destroy_win()
                 else:
-                    w, h, bgr = item
-                    show(bgr, w, h)
+                    show_png(item)
         except queue.Empty:
             pass
         except Exception:
@@ -251,14 +210,6 @@ def tk_photo_loop():
 
     root.after(50, process)
     root.mainloop()
-
-
-def photo_request_close():
-    photo_queue.put(None)
-
-
-def photo_request_show(w: int, h: int, bgr: bytes):
-    photo_queue.put((w, h, bgr))
 
 
 # ---------------- discovery ----------------
@@ -342,21 +293,14 @@ def _photo_client(conn):
                 break
             size = int.from_bytes(hdr, "big")
             if size == 0:
-                photo_request_close()
+                photo_queue.put(None)
                 continue
             if size > 50_000_000:
                 break
             payload = recv_exact(conn, size)
             if payload is None:
                 break
-            if len(payload) < 8:
-                continue
-            w = int.from_bytes(payload[:4], "big")
-            h = int.from_bytes(payload[4:8], "big")
-            bgr = payload[8:]
-            if len(bgr) != w * h * 3:
-                continue
-            photo_request_show(w, h, bgr)
+            photo_queue.put(payload)
     except Exception:
         pass
     finally:
