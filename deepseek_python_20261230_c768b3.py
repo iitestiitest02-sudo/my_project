@@ -13,7 +13,11 @@ HOST = "0.0.0.0"
 PORT = 50555
 DISCOVERY_PORT = 50556
 STUDENT_NAME = os.environ.get("STUDENT_NAME", socket.gethostname())
+
+# Если broadcast в комнате Radmin VPN не проходит, впиши сюда IP ПК директора из Radmin
 DISCOVERY_TARGET = "<broadcast>"
+
+# 1 = полный экран, 2 = в 2 раза меньше по каждой стороне (быстрее по VPN без JPEG)
 SCALE_DIV = 2
 
 WATCHDOG_FLAG = "--worker"
@@ -33,7 +37,7 @@ def hide_console():
         pass
 
 
-def acquire_single_instance_mutex(name: str = "Global\\RadminStudentStreamMutex"):
+def acquire_single_instance_mutex(name: str):
     if sys.platform != "win32":
         return None
     k32 = ctypes.windll.kernel32
@@ -82,7 +86,7 @@ def capture_screen_zlib(scale_div: int = 2) -> bytes:
     hbm = gdi32.CreateCompatibleBitmap(hdc_screen, dst_w, dst_h)
     old_bm = gdi32.SelectObject(hdc_mem, hbm)
 
-    gdi32.SetStretchBltMode(hdc_mem, 3)
+    gdi32.SetStretchBltMode(hdc_mem, 3)  # HALFTONE
     gdi32.StretchBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, 0, 0, src_w, src_h, SRCCOPY)
 
     bmi = BITMAPINFO()
