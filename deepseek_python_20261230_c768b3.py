@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-student_agent.py — ученик (только stdlib + WinAPI, без сторонних пакетов).
-Порты:
-  TCP 5000 — видео (директор подключается и читает кадры)
-  TCP 5001 — фото (директор шлёт [4 байта длина][JPEG] или 0 для закрытия)
-  UDP 50556 — discovery (broadcast-маячок)
+student_agent.py — ученик.
+- TCP 5000: отдаёт кадры экрана директору.
+- TCP 5001: принимает фото ([4 байта длина][JPEG] или 0 — закрыть).
+- UDP 50556: discovery-маячок.
+- Фото показывается во весь экран, без рамок, поверх панели задач.
 """
 
 import ctypes
 from ctypes import wintypes
 import io
 import os
+import queue
 import socket
 import struct
 import sys
@@ -28,6 +29,7 @@ FPS = 30
 SCALE_DIV = 2
 
 
+# ---------- WinAPI захват экрана ----------
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
         ("biSize", wintypes.DWORD),
@@ -102,61 +104,104 @@ def hide_console():
             pass
 
 
-# ---------- показ фото ----------
-photo_root = None
-photo_lock = threading.Lock()
+# ---------- потокобезопасный показ фото ----------
+photo_queue: "queue.Queue[bytes | None]" = queue.Queue()
 
 
-def close_photo_window():
-    global photo_root
-    with photo_lock:
-        if photo_root is not None:
-            try:
-                photo_root.destroy()
-            except Exception:
-                pass
-            photo_root = None
+def tk_photo_loop():
+    """Основной поток Tkinter: обрабатывает очередь показа/закрытия фото."""
+    root = tk.Tk()
+    root.withdraw()
 
+    win = None
+    lbl = None
+    tk_img = None
 
-def show_photo_bytes(jpeg_bytes: bytes):
-    global photo_root
-    close_photo_window()
-    if not jpeg_bytes:
-        return
-    try:
-        from PIL import Image, ImageTk
-    except Exception:
-        tmp = os.path.join(os.environ.get("TEMP", "."), "_student_photo.jpg")
-        with open(tmp, "wb") as f:
-            f.write(jpeg_bytes)
+    def process():
+        nonlocal win, lbl, tk_img
         try:
-            os.startfile(tmp)
+            while True:
+                item = photo_queue.get_nowait()
+                if item is None:
+                    # закрыть окно
+                    if win is not None:
+                        try:
+                            win.destroy()
+                        except Exception:
+                            pass
+                        win = None
+                        lbl = None
+                        tk_img = None
+                    continue
+
+                jpeg_bytes = item
+                # закрыть предыдущее
+                if win is not None:
+                    try:
+                        win.destroy()
+                    except Exception:
+                        pass
+                    win = None
+                    lbl = None
+                    tk_img = None
+
+                try:
+                    from PIL import Image, ImageTk
+                    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+                except Exception:
+                    # fallback: показать через временный файл
+                    tmp = os.path.join(os.environ.get("TEMP", "."), "_student_photo.jpg")
+                    with open(tmp, "wb") as f:
+                        f.write(jpeg_bytes)
+                    try:
+                        os.startfile(tmp)
+                    except Exception:
+                        pass
+                    continue
+
+                # Размеры экрана (включая панель задач)
+                sw = root.winfo_screenwidth()
+                sh = root.winfo_screenheight()
+
+                iw, ih = img.size
+                scale = min(sw / iw, sh / ih)
+                resized = img.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.BILINEAR)
+                tk_img = ImageTk.PhotoImage(resized)
+
+                win = tk.Toplevel(root)
+                win.overrideredirect(True)       # без рамок и заголовка
+                win.attributes("-topmost", True)  # поверх всех
+                win.configure(bg="black")
+                win.geometry(f"{sw}x{sh}+0+0")
+                try:
+                    win.config(cursor="none")
+                except Exception:
+                    pass
+
+                lbl = tk.Label(win, image=tk_img, bg="black")
+                lbl.image = tk_img
+                lbl.pack(expand=True)
+
+                # ESC тоже закрывает (на случай, если стоп-кнопка недоступна)
+                win.bind("<Escape>", lambda _e: photo_queue.put(None))
+                win.focus_force()
+        except queue.Empty:
+            pass
         except Exception:
             pass
-        return
 
-    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-    root = tk.Tk()
-    root.configure(bg="black")
-    root.attributes("-fullscreen", True)
-    root.attributes("-topmost", True)
-    try:
-        root.config(cursor="none")
-    except Exception:
-        pass
-    sw = root.winfo_screenwidth()
-    sh = root.winfo_screenheight()
-    iw, ih = img.size
-    scale = min(sw / iw, sh / ih)
-    resized = img.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.BILINEAR)
-    tk_img = ImageTk.PhotoImage(resized)
-    lbl = tk.Label(root, image=tk_img, bg="black")
-    lbl.image = tk_img
-    lbl.pack(expand=True)
-    root.bind("<Escape>", lambda _e: close_photo_window())
-    with photo_lock:
-        photo_root = root
+        root.after(50, process)
+
+    root.after(50, process)
     root.mainloop()
+
+
+def request_close_photo():
+    photo_queue.put(None)
+
+
+def request_show_photo(jpeg_bytes: bytes):
+    photo_queue.put(jpeg_bytes)
 
 
 # ---------- discovery ----------
@@ -173,7 +218,7 @@ def discovery_beacon(stop_event):
     sock.close()
 
 
-# ---------- TCP серверы ----------
+# ---------- TCP-серверы ----------
 def stream_server():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -240,14 +285,14 @@ def _photo_client(conn):
                 break
             size = int.from_bytes(hdr, "big")
             if size == 0:
-                close_photo_window()
+                request_close_photo()
                 continue
             if size > 20_000_000:
                 break
             payload = recv_exact(conn, size)
             if payload is None:
                 break
-            threading.Thread(target=show_photo_bytes, args=(payload,), daemon=True).start()
+            request_show_photo(payload)
     except Exception:
         pass
     finally:
@@ -263,5 +308,4 @@ if __name__ == "__main__":
     threading.Thread(target=discovery_beacon, args=(stop_event,), daemon=True).start()
     threading.Thread(target=stream_server, daemon=True).start()
     threading.Thread(target=photo_server, daemon=True).start()
-    while True:
-        time.sleep(1)
+    tk_photo_loop()
