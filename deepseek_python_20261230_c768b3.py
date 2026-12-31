@@ -3,6 +3,7 @@ from ctypes import wintypes
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -12,12 +13,10 @@ HOST = "0.0.0.0"
 PORT = 50555
 DISCOVERY_PORT = 50556
 STUDENT_NAME = os.environ.get("STUDENT_NAME", socket.gethostname())
-
-# Если broadcast в комнате Radmin не проходит, впиши сюда IP ПК директора из Radmin
 DISCOVERY_TARGET = "<broadcast>"
-
-# 1 = полный экран, 2 = в 2 раза меньше по каждой стороне (быстрее по VPN без JPEG)
 SCALE_DIV = 2
+
+WATCHDOG_FLAG = "--worker"
 
 
 def hide_console():
@@ -28,10 +27,21 @@ def hide_console():
         u32 = ctypes.windll.user32
         hwnd = k32.GetConsoleWindow()
         if hwnd:
-            u32.ShowWindow(hwnd, 0)
+            u32.ShowWindow(hwnd, 0)  # SW_HIDE
         k32.FreeConsole()
     except Exception:
         pass
+
+
+def acquire_single_instance_mutex(name: str = "Global\\RadminStudentStreamMutex"):
+    if sys.platform != "win32":
+        return None
+    k32 = ctypes.windll.kernel32
+    handle = k32.CreateMutexW(None, False, name)
+    ERROR_ALREADY_EXISTS = 183
+    if k32.GetLastError() == ERROR_ALREADY_EXISTS:
+        return None
+    return handle
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -72,7 +82,7 @@ def capture_screen_zlib(scale_div: int = 2) -> bytes:
     hbm = gdi32.CreateCompatibleBitmap(hdc_screen, dst_w, dst_h)
     old_bm = gdi32.SelectObject(hdc_mem, hbm)
 
-    gdi32.SetStretchBltMode(hdc_mem, 3)  # HALFTONE
+    gdi32.SetStretchBltMode(hdc_mem, 3)
     gdi32.StretchBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, 0, 0, src_w, src_h, SRCCOPY)
 
     bmi = BITMAPINFO()
@@ -160,8 +170,12 @@ def handle_client(conn: socket.socket, state: StreamState):
         conn.close()
 
 
-def main():
+def run_worker():
     hide_console()
+    _mutex = acquire_single_instance_mutex("Global\\RadminStudentWorkerMutex")
+    if _mutex is None:
+        return
+
     state = StreamState()
     threading.Thread(target=discovery_beacon, args=(state,), daemon=True).start()
 
@@ -177,6 +191,42 @@ def main():
     except KeyboardInterrupt:
         state.active = False
         server.close()
+
+
+def run_supervisor():
+    hide_console()
+    _mutex = acquire_single_instance_mutex("Global\\RadminStudentSupervisorMutex")
+    if _mutex is None:
+        return
+
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+
+    while True:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, WATCHDOG_FLAG]
+        else:
+            pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            interp = pyw if os.path.exists(pyw) else sys.executable
+            cmd = [interp, os.path.abspath(__file__), WATCHDOG_FLAG]
+
+        proc = subprocess.Popen(
+            cmd,
+            creationflags=creationflags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        proc.wait()
+        time.sleep(1.5)
+
+
+def main():
+    if WATCHDOG_FLAG in sys.argv:
+        run_worker()
+    else:
+        run_supervisor()
 
 
 if __name__ == "__main__":
