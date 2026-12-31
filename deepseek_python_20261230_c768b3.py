@@ -12,9 +12,11 @@ HOST = "0.0.0.0"
 PORT = 50555
 DISCOVERY_PORT = 50556
 STUDENT_NAME = os.environ.get("STUDENT_NAME", socket.gethostname())
+
+# Если broadcast в комнате Radmin не проходит, впиши сюда IP ПК директора из Radmin
 DISCOVERY_TARGET = "<broadcast>"
 
-# Масштаб для экономии канала без JPEG-кодека (1 = полный экран, 2 = в 2 раза меньше по каждой стороне)
+# 1 = полный экран, 2 = в 2 раза меньше по каждой стороне (быстрее по VPN без JPEG)
 SCALE_DIV = 2
 
 
@@ -56,12 +58,12 @@ SRCCOPY = 0x00CC0020
 DIB_RGB_COLORS = 0
 
 
-def capture_screen_zlib(scale_div: int = 2):
+def capture_screen_zlib(scale_div: int = 2) -> bytes:
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
 
-    src_w = user32.GetSystemMetrics(0)
-    src_h = user32.GetSystemMetrics(1)
+    src_w = max(1, user32.GetSystemMetrics(0))
+    src_h = max(1, user32.GetSystemMetrics(1))
     dst_w = max(1, src_w // scale_div)
     dst_h = max(1, src_h // scale_div)
 
@@ -76,13 +78,12 @@ def capture_screen_zlib(scale_div: int = 2):
     bmi = BITMAPINFO()
     bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
     bmi.bmiHeader.biWidth = dst_w
-    bmi.bmiHeader.biHeight = -dst_h  # top-down BGRx
+    bmi.bmiHeader.biHeight = -dst_h
     bmi.bmiHeader.biPlanes = 1
     bmi.bmiHeader.biBitCount = 32
     bmi.bmiHeader.biCompression = 0
 
-    buf_size = dst_w * dst_h * 4
-    buf = ctypes.create_string_buffer(buf_size)
+    buf = ctypes.create_string_buffer(dst_w * dst_h * 4)
     gdi32.GetDIBits(hdc_mem, hbm, 0, dst_h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
 
     gdi32.SelectObject(hdc_mem, old_bm)
@@ -90,7 +91,6 @@ def capture_screen_zlib(scale_div: int = 2):
     gdi32.DeleteDC(hdc_mem)
     user32.ReleaseDC(None, hdc_screen)
 
-    # Конвертация BGRX -> RGB и сжатие
     raw = bytearray(buf.raw)
     rgb = bytearray(dst_w * dst_h * 3)
     rgb[0::3] = raw[2::4]
@@ -98,7 +98,7 @@ def capture_screen_zlib(scale_div: int = 2):
     rgb[2::3] = raw[0::4]
 
     compressed = zlib.compress(bytes(rgb), level=1)
-    header = struct.pack("!BHH", 1, dst_w, dst_h)  # format=1 (zlib RGB), width, height
+    header = struct.pack("!BHH", 1, dst_w, dst_h)
     return header + compressed
 
 
