@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
 student_agent.py — ученик.
-TCP 5000 — видео
-TCP 5001 — фото: [4б len][PNG]; len=0 — закрыть
+TCP 5000  — трансляция экрана
+TCP 5001  — фото: [4б len][PNG] или [4б 0] — закрыть
 UDP 50556 — discovery
-Фото: Tkinter Toplevel overrideredirect(True) + PhotoImage(PNG).
-Без PIL. Без рамки. На весь экран. Поверх всех.
+Фото: Tkinter overrideredirect(True), на весь экран, поверх всех, без PIL.
 """
 
 import ctypes
@@ -127,7 +126,7 @@ def hide_console():
         pass
 
 
-# ---------------- Tkinter-показ PNG ----------------
+# ---------------- Tkinter показ PNG ----------------
 photo_queue: "queue.Queue[bytes | None]" = queue.Queue()
 
 
@@ -173,7 +172,7 @@ def tk_photo_loop():
             tk_img = None
 
         if tk_img is not None:
-            # Подгоняем по размеру с сохранением пропорций через zoom/subsample
+            # Масштабируем под экран с сохранением пропорций
             iw, ih = tk_img.width(), tk_img.height()
             scale = min(sw / max(1, iw), sh / max(1, ih))
             if scale > 1:
@@ -184,11 +183,11 @@ def tk_photo_loop():
                 k = max(1, int(1 / scale))
                 tk_img = tk_img.subsample(k, k)
 
-            lbl = tk.Label(win, image=tk_img, bg="black")
+            lbl = tk.Label(win, image=tk_img, bg="black", borderwidth=0, highlightthickness=0)
             lbl.image = tk_img
             lbl.place(relx=0.5, rely=0.5, anchor="center")
         else:
-            lbl = tk.Label(win, text="", bg="black")
+            lbl = tk.Label(win, bg="black", borderwidth=0, highlightthickness=0)
             lbl.pack(fill=tk.BOTH, expand=True)
 
         win.bind("<Escape>", lambda _e: photo_queue.put(None))
