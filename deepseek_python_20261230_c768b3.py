@@ -1,317 +1,267 @@
 #!/usr/bin/env python3
 """
-director_app.py — панель директора.
-- Подключается к ученику на 5000 для просмотра экрана.
-- Подключается к ученику на 5001 и отправляет фото (или 0 для закрытия).
+student_agent.py — ученик (только stdlib + WinAPI, без сторонних пакетов).
+Порты:
+  TCP 5000 — видео (директор подключается и читает кадры)
+  TCP 5001 — фото (директор шлёт [4 байта длина][JPEG] или 0 для закрытия)
+  UDP 50556 — discovery (broadcast-маячок)
 """
 
+import ctypes
+from ctypes import wintypes
 import io
 import os
 import socket
 import struct
+import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 import zlib
-import cv2
-import numpy as np
-from PIL import Image, ImageTk
+import tkinter as tk
 
-DEFAULT_PORT = 5000
+STUDENT_NAME = os.environ.get("STUDENT_NAME", socket.gethostname())
+STREAM_PORT = 5000
 PHOTO_PORT = 5001
+DISCOVERY_PORT = 50556
+DISCOVERY_TARGET = "<broadcast>"
+FPS = 30
+SCALE_DIV = 2
 
 
-def decode_frame(payload: bytes):
-    if not payload:
-        return None
-    if payload[0] == 1 and len(payload) > 5:
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+SRCCOPY = 0x00CC0020
+DIB_RGB_COLORS = 0
+
+
+def capture_screen_rgb(scale_div: int = 2):
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    src_w = max(1, user32.GetSystemMetrics(0))
+    src_h = max(1, user32.GetSystemMetrics(1))
+    dst_w = max(1, src_w // scale_div)
+    dst_h = max(1, src_h // scale_div)
+
+    hdc_screen = user32.GetDC(None)
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    hbm = gdi32.CreateCompatibleBitmap(hdc_screen, dst_w, dst_h)
+    old_bm = gdi32.SelectObject(hdc_mem, hbm)
+
+    gdi32.SetStretchBltMode(hdc_mem, 3)
+    gdi32.StretchBlt(hdc_mem, 0, 0, dst_w, dst_h, hdc_screen, 0, 0, src_w, src_h, SRCCOPY)
+
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = dst_w
+    bmi.bmiHeader.biHeight = -dst_h
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = 0
+
+    buf = ctypes.create_string_buffer(dst_w * dst_h * 4)
+    gdi32.GetDIBits(hdc_mem, hbm, 0, dst_h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
+
+    gdi32.SelectObject(hdc_mem, old_bm)
+    gdi32.DeleteObject(hbm)
+    gdi32.DeleteDC(hdc_mem)
+    user32.ReleaseDC(None, hdc_screen)
+
+    raw = bytearray(buf.raw)
+    rgb = bytearray(dst_w * dst_h * 3)
+    rgb[0::3] = raw[2::4]
+    rgb[1::3] = raw[1::4]
+    rgb[2::3] = raw[0::4]
+    return dst_w, dst_h, bytes(rgb)
+
+
+def hide_console():
+    if sys.platform == "win32":
         try:
-            w, h = struct.unpack("!HH", payload[1:5])
-            raw = zlib.decompress(payload[5:])
-            if len(raw) == w * h * 3:
-                return np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+            hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 0)
         except Exception:
-            return None
-        return None
-    img = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if img is not None:
-        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    return None
+            pass
 
 
-class Receiver:
-    def __init__(self, key, name, ip, port):
-        self.key = key
-        self.student_name = name
-        self.ip = ip
-        self.port = port
-        self.frame = None
-        self.fps_real = 0.0
-        self.online = False
-        self.last_error = ""
-        self.lock = threading.Lock()
-        self.running = True
-        self.sock = None
-        threading.Thread(target=self._loop, daemon=True).start()
+# ---------- показ фото ----------
+photo_root = None
+photo_lock = threading.Lock()
 
-    def _recv_exact(self, sock, n):
-        buf = bytearray()
-        while self.running and len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                return None
-            buf.extend(chunk)
-        return bytes(buf) if len(buf) == n else None
 
-    def _loop(self):
-        while self.running:
-            s = None
+def close_photo_window():
+    global photo_root
+    with photo_lock:
+        if photo_root is not None:
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(3.0)
-                s.connect((self.ip, self.port))
-                s.settimeout(2.0)
-                self.sock = s
-                with self.lock:
-                    self.online = True
-                    self.last_error = ""
-                while self.running:
-                    size_data = self._recv_exact(s, 4)
-                    if not size_data:
-                        break
-                    size = struct.unpack("!I", size_data)[0]
-                    if size <= 0 or size > 40_000_000:
-                        break
-                    payload = self._recv_exact(s, size)
-                    if not payload:
-                        break
-                    rgb = decode_frame(payload)
-                    if rgb is not None:
-                        with self.lock:
-                            self.frame = rgb
-                            self.online = True
-            except Exception as exc:
-                with self.lock:
-                    self.last_error = type(exc).__name__
-                time.sleep(1.2)
-            finally:
-                with self.lock:
-                    self.online = False
-                self.sock = None
-                if s:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
-
-    def stop(self):
-        self.running = False
-        s = self.sock
-        if s:
-            try:
-                s.shutdown(socket.SHUT_RDWR)
+                photo_root.destroy()
             except Exception:
                 pass
-            try:
-                s.close()
-            except Exception:
-                pass
+            photo_root = None
 
 
-class DirectorApp:
-    def __init__(self, root):
-        self.root = root
-        root.title("Radmin Monitor — Панель директора")
-        root.geometry("1180x740")
-        root.configure(bg="#121417")
-
-        self.receivers = {}
-        self.keys = []
-        self.closing = False
-        self.photo_refs = []
-
-        self._build_ui()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self._tick()
-
-    def _build_ui(self):
-        top = tk.Frame(self.root, bg="#1b1f24", padx=10, pady=8)
-        top.pack(fill=tk.X)
-
-        tk.Label(top, text="Ученик:", bg="#1b1f24", fg="#e6edf3",
-                 font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT)
-        self.combo = ttk.Combobox(top, values=[], state="readonly", width=26)
-        self.combo.pack(side=tk.LEFT, padx=(6, 12))
-
-        tk.Button(top, text="📷 Показать фото ученику",
-                  command=self._send_photo_to_student,
-                  bg="#7c3aed", fg="white", relief=tk.FLAT,
-                  padx=10, pady=3).pack(side=tk.LEFT, padx=8)
-
-        tk.Button(top, text="■ Стоп фото",
-                  command=self._stop_photo_on_student,
-                  bg="#dc2626", fg="white", relief=tk.FLAT,
-                  padx=10, pady=3).pack(side=tk.LEFT, padx=4)
-
-        tk.Button(top, text="Закрыть", command=self.on_close,
-                  bg="#dc2626", fg="white", relief=tk.FLAT,
-                  padx=10, pady=3).pack(side=tk.RIGHT)
-
-        manual = tk.Frame(self.root, bg="#161a1f", padx=10, pady=6)
-        manual.pack(fill=tk.X)
-
-        tk.Label(manual, text="IP ученика (Radmin):", bg="#161a1f",
-                 fg="#cbd5e1", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.ip_entry = tk.Entry(manual, width=18, bg="#0f1216",
-                                 fg="#f8fafc", relief=tk.FLAT)
-        self.ip_entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
-        self.ip_entry.insert(0, "26.")
-        self.ip_entry.bind("<Return>", lambda _e: self._add_manual_student())
-
-        tk.Label(manual, text="Имя:", bg="#161a1f",
-                 fg="#cbd5e1", font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        self.name_entry = tk.Entry(manual, width=18, bg="#0f1216",
-                                   fg="#f8fafc", relief=tk.FLAT)
-        self.name_entry.pack(side=tk.LEFT, padx=(6, 8), ipady=2)
-        self.name_entry.bind("<Return>", lambda _e: self._add_manual_student())
-
-        tk.Button(manual, text="Добавить", command=self._add_manual_student,
-                  bg="#16a34a", fg="white", relief=tk.FLAT,
-                  padx=10, pady=2).pack(side=tk.LEFT)
-
-        self.status_var = tk.StringVar(value="Готов")
-        tk.Label(self.root, textvariable=self.status_var,
-                 bg="#121417", fg="#9ca3af", anchor="w",
-                 padx=12, pady=4).pack(fill=tk.X, side=tk.BOTTOM)
-
-        self.canvas = tk.Canvas(self.root, bg="#0b0d10", highlightthickness=0)
-        self.canvas.pack(fill=tk.BOTH, expand=True)
-
-    def _add_manual_student(self):
-        ip = self.ip_entry.get().strip()
-        name = self.name_entry.get().strip() or ip
-        if ip not in [r.ip for r in self.receivers.values()]:
-            key = f"{name} ({ip})"
-            self.receivers[key] = Receiver(key, name, ip, DEFAULT_PORT)
-            self.keys = sorted(self.receivers.keys())
-            self.combo["values"] = self.keys
-        self.combo.set(f"{name} ({ip})")
-        self.status_var.set(f"Добавлен {name} ({ip})")
-
-    def _selected_receiver(self):
-        key = self.combo.get()
-        if key in self.receivers:
-            return self.receivers[key]
-        return None
-
-    def _send_photo_to_student(self):
-        rec = self._selected_receiver()
-        if rec is None:
-            messagebox.showwarning("Внимание", "Сначала выберите/добавьте ученика")
-            return
-        path = filedialog.askopenfilename(
-            title="Выберите фото",
-            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"), ("Все", "*.*")]
-        )
-        if not path:
-            return
+def show_photo_bytes(jpeg_bytes: bytes):
+    global photo_root
+    close_photo_window()
+    if not jpeg_bytes:
+        return
+    try:
+        from PIL import Image, ImageTk
+    except Exception:
+        tmp = os.path.join(os.environ.get("TEMP", "."), "_student_photo.jpg")
+        with open(tmp, "wb") as f:
+            f.write(jpeg_bytes)
         try:
-            img = Image.open(path).convert("RGB")
-        except Exception as e:
-            messagebox.showerror("Ошибка", str(e))
-            return
+            os.startfile(tmp)
+        except Exception:
+            pass
+        return
 
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=85)
-        jpeg = buf.getvalue()
-
-        def send():
-            try:
-                s = socket.create_connection((rec.ip, PHOTO_PORT), timeout=5.0)
-                s.sendall(struct.pack("!I", len(jpeg)) + jpeg)
-                s.close()
-                self.root.after(0, lambda: self.status_var.set(
-                    f"Фото отправлено {rec.ip}:{PHOTO_PORT} ({os.path.basename(path)})"))
-            except Exception as e:
-                self.root.after(0, lambda: messagebox.showerror(
-                    "Ошибка отправки", f"{rec.ip}:{PHOTO_PORT}\n{e}"))
-
-        threading.Thread(target=send, daemon=True).start()
-
-    def _stop_photo_on_student(self):
-        rec = self._selected_receiver()
-        if rec is None:
-            return
-
-        def send():
-            try:
-                s = socket.create_connection((rec.ip, PHOTO_PORT), timeout=5.0)
-                s.sendall(struct.pack("!I", 0))
-                s.close()
-                self.root.after(0, lambda: self.status_var.set(f"Отправлен Стоп фото {rec.ip}"))
-            except Exception as e:
-                self.root.after(0, lambda: messagebox.showerror("Ошибка", str(e)))
-
-        threading.Thread(target=send, daemon=True).start()
-
-    def _fit_photo(self, rgb, box_w, box_h):
-        ih, iw = rgb.shape[:2]
-        scale = min(box_w / max(1, iw), box_h / max(1, ih))
-        resized = Image.fromarray(rgb).resize(
-            (max(1, int(iw * scale)), max(1, int(ih * scale))),
-            Image.Resampling.BILINEAR
-        )
-        return ImageTk.PhotoImage(resized)
-
-    def _tick(self):
-        if self.closing:
-            return
-        w = max(200, self.canvas.winfo_width())
-        h = max(200, self.canvas.winfo_height())
-        self.canvas.delete("all")
-        self.photo_refs.clear()
-
-        rec = self._selected_receiver()
-        if rec is not None:
-            with rec.lock:
-                frame = None if rec.frame is None else rec.frame.copy()
-                online = rec.online
-                fps_real = rec.fps_real
-            if frame is not None:
-                photo = self._fit_photo(frame, w - 20, h - 20)
-                self.photo_refs.append(photo)
-                self.canvas.create_image(w // 2, h // 2, image=photo)
-            else:
-                self.canvas.create_text(
-                    w // 2, h // 2,
-                    text=f"Подключение к {rec.student_name} ({rec.ip}:{rec.port})...",
-                    fill="#9ca3af", font=("Segoe UI", 14)
-                )
-            self.status_var.set(f"{rec.student_name} ({rec.ip}) | "
-                                f"{'ONLINE' if online else 'OFFLINE'} | {fps_real:.1f} FPS")
-        else:
-            self.canvas.create_text(
-                w // 2, h // 2,
-                text="Введите IP ученика и нажмите Добавить",
-                fill="#9ca3af", font=("Segoe UI", 14)
-            )
-        self.root.after(33, self._tick)
-
-    def on_close(self):
-        if self.closing:
-            return
-        self.closing = True
-        for r in self.receivers.values():
-            r.stop()
-        self.root.destroy()
-
-
-def main():
+    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
     root = tk.Tk()
-    DirectorApp(root)
+    root.configure(bg="black")
+    root.attributes("-fullscreen", True)
+    root.attributes("-topmost", True)
+    try:
+        root.config(cursor="none")
+    except Exception:
+        pass
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    iw, ih = img.size
+    scale = min(sw / iw, sh / ih)
+    resized = img.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.BILINEAR)
+    tk_img = ImageTk.PhotoImage(resized)
+    lbl = tk.Label(root, image=tk_img, bg="black")
+    lbl.image = tk_img
+    lbl.pack(expand=True)
+    root.bind("<Escape>", lambda _e: close_photo_window())
+    with photo_lock:
+        photo_root = root
     root.mainloop()
 
 
+# ---------- discovery ----------
+def discovery_beacon(stop_event):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    payload = f"RADMIN_STUDENT|{STUDENT_NAME}|{STREAM_PORT}".encode("utf-8")
+    while not stop_event.is_set():
+        try:
+            sock.sendto(payload, (DISCOVERY_TARGET, DISCOVERY_PORT))
+        except OSError:
+            pass
+        time.sleep(2.0)
+    sock.close()
+
+
+# ---------- TCP серверы ----------
+def stream_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", STREAM_PORT))
+    srv.listen(4)
+    while True:
+        try:
+            conn, _ = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            threading.Thread(target=_stream_client, args=(conn,), daemon=True).start()
+        except Exception:
+            time.sleep(0.5)
+
+
+def _stream_client(conn):
+    interval = 1.0 / FPS
+    try:
+        while True:
+            t0 = time.time()
+            w, h, rgb = capture_screen_rgb(SCALE_DIV)
+            comp = zlib.compress(rgb, level=1)
+            payload = struct.pack("!BHH", 1, w, h) + comp
+            conn.sendall(struct.pack("!I", len(payload)) + payload)
+            sleep = interval - (time.time() - t0)
+            if sleep > 0:
+                time.sleep(sleep)
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def photo_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", PHOTO_PORT))
+    srv.listen(4)
+    while True:
+        try:
+            conn, _ = srv.accept()
+            threading.Thread(target=_photo_client, args=(conn,), daemon=True).start()
+        except Exception:
+            time.sleep(0.5)
+
+
+def _photo_client(conn):
+    try:
+        while True:
+            hdr = recv_exact(conn, 4)
+            if not hdr:
+                break
+            size = int.from_bytes(hdr, "big")
+            if size == 0:
+                close_photo_window()
+                continue
+            if size > 20_000_000:
+                break
+            payload = recv_exact(conn, size)
+            if payload is None:
+                break
+            threading.Thread(target=show_photo_bytes, args=(payload,), daemon=True).start()
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
-    main()
+    hide_console()
+    stop_event = threading.Event()
+    threading.Thread(target=discovery_beacon, args=(stop_event,), daemon=True).start()
+    threading.Thread(target=stream_server, daemon=True).start()
+    threading.Thread(target=photo_server, daemon=True).start()
+    while True:
+        time.sleep(1)
